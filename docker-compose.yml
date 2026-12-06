@@ -1,0 +1,163 @@
+# ColdChain Guardian — local / single-server deployment.
+#
+#   ./scripts/init-env.sh          # creates .env with random secrets (once)
+#   docker compose up -d --build   # http://localhost:8080
+#
+# Optional services are enabled with COMPOSE_PROFILES in .env:
+#   simulator  device simulator control service (development, training, validation)
+#   mail       Mailpit SMTP sink with a web UI on :8025 (development only)
+name: coldchain-guardian
+
+x-backend-env: &backend-env
+  ENVIRONMENT: ${ENVIRONMENT:-development}
+  LOG_FORMAT: json
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+  TIMESCALEDB_ENABLED: ${TIMESCALEDB_ENABLED:-true}
+  JWT_SECRET: ${JWT_SECRET:?run scripts/init-env.sh to create .env}
+  ACCESS_TOKEN_TTL_MINUTES: ${ACCESS_TOKEN_TTL_MINUTES:-480}
+  FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:-http://localhost:8080}
+  ORGANIZATION_NAME: ${ORGANIZATION_NAME:-Example Pharma Distribution}
+  DEFAULT_TIMEZONE: ${DEFAULT_TIMEZONE:-UTC}
+  MQTT_HOST: mqtt
+  MQTT_PORT: 1883
+  MQTT_DEVICE_AUTH_MODE: dynsec
+  MQTT_DYNSEC_ADMIN_USERNAME: ${MQTT_DYNSEC_ADMIN_USERNAME}
+  MQTT_DYNSEC_ADMIN_PASSWORD: ${MQTT_DYNSEC_ADMIN_PASSWORD}
+  MQTT_INGESTOR_USERNAME: ${MQTT_INGESTOR_USERNAME}
+  MQTT_INGESTOR_PASSWORD: ${MQTT_INGESTOR_PASSWORD}
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_PORT: ${SMTP_PORT:-587}
+  SMTP_USERNAME: ${SMTP_USERNAME:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  SMTP_FROM: ${SMTP_FROM:-coldchain-guardian@localhost}
+  SMTP_STARTTLS: ${SMTP_STARTTLS:-true}
+  SIMULATOR_CONTROL_URL: ${SIMULATOR_CONTROL_URL:-}
+  SIMULATOR_CONTROL_TOKEN: ${SIMULATOR_CONTROL_TOKEN:-}
+
+services:
+  db:
+    # TimescaleDB is optional: with plain postgres:16 set TIMESCALEDB_ENABLED=false.
+    image: timescale/timescaledb:latest-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/init-env.sh to create .env}
+      TIMESCALEDB_TELEMETRY: "off"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  mqtt:
+    build: ./infrastructure/mosquitto
+    image: coldchain-guardian/mqtt:${APP_VERSION:-0.1.0}
+    restart: unless-stopped
+    environment:
+      MQTT_DYNSEC_ADMIN_USERNAME: ${MQTT_DYNSEC_ADMIN_USERNAME:?run scripts/init-env.sh to create .env}
+      MQTT_DYNSEC_ADMIN_PASSWORD: ${MQTT_DYNSEC_ADMIN_PASSWORD}
+      MQTT_INGESTOR_USERNAME: ${MQTT_INGESTOR_USERNAME}
+      MQTT_INGESTOR_PASSWORD: ${MQTT_INGESTOR_PASSWORD}
+    volumes:
+      - mqtt-data:/mosquitto/data
+    ports:
+      # Devices connect here. Plain MQTT: use only on a trusted network or add TLS (see docs).
+      - "${MQTT_BIND:-127.0.0.1}:${MQTT_PUBLIC_PORT:-1883}:1883"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 1883"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    # One-shot job: schema migrations, roles/permissions, initial administrator (idempotent).
+    build: ./backend
+    image: coldchain-guardian/backend:${APP_VERSION:-0.1.0}
+    command: ["sh", "-c", "alembic upgrade head && python -m app.cli bootstrap"]
+    environment:
+      <<: *backend-env
+      INITIAL_ADMIN_USERNAME: ${INITIAL_ADMIN_USERNAME:-}
+      INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
+      INITIAL_ADMIN_EMAIL: ${INITIAL_ADMIN_EMAIL:-}
+      SEED_SAMPLE_DATA: ${SEED_SAMPLE_DATA:-false}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+    healthcheck:
+      disable: true
+
+  api:
+    image: coldchain-guardian/backend:${APP_VERSION:-0.1.0}
+    restart: unless-stopped
+    environment: *backend-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      mqtt:
+        condition: service_healthy
+
+  worker:
+    # MQTT ingestion, rules engine, connectivity monitor, escalation, e-mail dispatch.
+    image: coldchain-guardian/backend:${APP_VERSION:-0.1.0}
+    command: ["python", "-m", "app.worker"]
+    restart: unless-stopped
+    stop_grace_period: 20s
+    environment: *backend-env
+    healthcheck:
+      # The worker has no HTTP port: healthy = recent heartbeat in the database with MQTT connected.
+      test: ["CMD", "python", "-m", "app.cli", "worker-health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      mqtt:
+        condition: service_healthy
+
+  simulator:
+    profiles: ["simulator"]
+    build: ./simulator
+    image: coldchain-guardian/simulator:${APP_VERSION:-0.1.0}
+    restart: unless-stopped
+    environment:
+      SIMULATOR_CONTROL_TOKEN: ${SIMULATOR_CONTROL_TOKEN:?SIMULATOR_CONTROL_TOKEN is required with the simulator profile}
+      MQTT_HOST: mqtt
+      MQTT_PORT: 1883
+      SIM_OUTBOX_PATH: /data/simulator-outbox.db
+    volumes:
+      - simulator-data:/data
+    depends_on:
+      # The ingestion worker must be subscribed before simulated devices publish.
+      worker:
+        condition: service_started
+      mqtt:
+        condition: service_healthy
+
+  web:
+    build: ./frontend
+    image: coldchain-guardian/web:${APP_VERSION:-0.1.0}
+    restart: unless-stopped
+    ports:
+      - "${WEB_BIND:-127.0.0.1}:${WEB_PORT:-8080}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+
+  mailpit:
+    profiles: ["mail"]
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025"
+
+volumes:
+  db-data:
+  mqtt-data:
+  simulator-data:

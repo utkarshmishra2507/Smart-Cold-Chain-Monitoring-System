@@ -1,0 +1,28 @@
+# secrets and local configuration
+.env
+.env.*
+!.env.example
+*.secret
+
+# backups (contain the audit trail and password hashes)
+backups/
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# node / build output
+node_modules/
+dist/
+coverage/
+e2e/test-results/
+e2e/playwright-report/
+
+# simulator store-and-forward databases
+*.db
+*.db-shm
+*.db-wal
